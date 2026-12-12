@@ -90,7 +90,7 @@ def test_maintenance_initializes_native_scheduler_stores(
     monkeypatch.setattr(workspace_helpers, "_workspace_store", None)
     monkeypatch.setattr(trace_archival_config, "_TRACE_ARCHIVAL_SERVER_CONFIG_CACHE", None)
     monkeypatch.setattr(trace_archival_service, "_TRACE_ARCHIVAL_SCHEDULER_LAST_RUN_MONOTONIC", 0)
-    tracking = maintenance.initialize_stores()
+    tracking, _ = maintenance.initialize_stores()
     assert tracking.db_uri == store.db_uri
     assert trace_archival_service.run_trace_archival_scheduler() == 1
     with ServerWorkspaceContext("team"):

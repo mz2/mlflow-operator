@@ -91,7 +91,7 @@ To download a specific file:
 minio.download_file(default_bucket_name,'<minio file path>', '<notebook server file path>')
 ```
 
-## Trace archival
+## Trace retention
 
-See [Trace archival](docs/how-to/manage/trace-retention.rst) for scheduled archival
-of older trace payloads.
+See [Trace archival and retention previews](docs/how-to/manage/trace-retention.rst)
+for optional deployment-managed maintenance. Permanent deletion is not enabled.

@@ -69,7 +69,7 @@ from ops.charm import CharmBase
 from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, WaitingStatus
 from ops.pebble import ExecError, Layer
 
-from maintenance_config import parse_archival
+from maintenance_config import parse_archival, parse_policy
 from services.s3 import S3BucketWrapper
 
 MAINTENANCE_DIR = "/var/lib/pebble/default/maintenance"
@@ -442,10 +442,11 @@ class MlflowCharm(CharmBase):
         enabled = self._maintenance_enabled()
         layer_config["services"][MAINTENANCE_SERVICE] = {
             "override": "replace",
-            "summary": "Trace archival",
+            "summary": "Trace archival and retention preview",
             "command": (
                 f"python3 {MAINTENANCE_DIR}/maintenance.py "
-                f"--archival-config {MAINTENANCE_DIR}/archival.json"
+                f"--archival-config {MAINTENANCE_DIR}/archival.json "
+                f"--preview-config {MAINTENANCE_DIR}/preview.json"
             ),
             "startup": "enabled" if enabled else "disabled",
             "environment": self._maintenance_environment(),
@@ -456,7 +457,9 @@ class MlflowCharm(CharmBase):
         digest = hashlib.sha256()
         for content in (
             self.config["trace_archival_config"],
+            self.config["retention_preview"],
             Path("src/maintenance.py").read_text(),
+            Path("src/retention.py").read_text(),
             Path("src/maintenance_config.py").read_text(),
         ):
             digest.update(content.encode())
@@ -466,9 +469,10 @@ class MlflowCharm(CharmBase):
     def _maintenance_enabled(self) -> bool:
         try:
             archival = parse_archival(self.config["trace_archival_config"])
+            policy = parse_policy(self.config["retention_preview"])
         except ValueError as error:
             raise ErrorWithStatus(str(error), BlockedStatus) from error
-        return bool(archival and archival["trace_archival"]["enabled"])
+        return bool(policy.scopes or (archival and archival["trace_archival"]["enabled"]))
 
     def _reconcile_maintenance(self) -> None:
         enabled = self._maintenance_enabled()
@@ -479,7 +483,7 @@ class MlflowCharm(CharmBase):
         if (not enabled or changed) and MAINTENANCE_SERVICE in services:
             if services[MAINTENANCE_SERVICE].is_running():
                 self.container.stop(MAINTENANCE_SERVICE)
-        for name in ("maintenance.py", "maintenance_config.py"):
+        for name in ("maintenance.py", "maintenance_config.py", "retention.py"):
             self.container.push(
                 f"{MAINTENANCE_DIR}/{name}",
                 Path(f"src/{name}").read_text(),
@@ -494,6 +498,12 @@ class MlflowCharm(CharmBase):
             make_dirs=True,
             permissions=0o644,
         )
+        self.container.push(
+            f"{MAINTENANCE_DIR}/preview.json",
+            self.config["retention_preview"],
+            make_dirs=True,
+            permissions=0o644,
+        )
         if enabled:
             process = self.container.exec(
                 [
@@ -502,6 +512,8 @@ class MlflowCharm(CharmBase):
                     "--check",
                     "--archival-config",
                     f"{MAINTENANCE_DIR}/archival.json",
+                    "--preview-config",
+                    f"{MAINTENANCE_DIR}/preview.json",
                 ]
             )
             try:

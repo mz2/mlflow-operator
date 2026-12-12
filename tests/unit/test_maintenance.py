@@ -25,17 +25,19 @@ def settings(tmp_path):
             }
         )
     )
-    return str(archival)
+    preview = tmp_path / "preview.json"
+    preview.write_text("")
+    return str(archival), str(preview)
 
 
 def test_configuration_check_does_not_open_stores(settings, monkeypatch):
     monkeypatch.setattr(maintenance, "initialize_stores", Mock(side_effect=AssertionError))
-    archival, digest = maintenance.load_settings(settings)
+    archival, _, digest = maintenance.load_settings(*settings)
     assert archival["trace_archival"]["enabled"] is True
     assert len(digest) == 64
     monkeypatch.setattr(maintenance, "version", lambda _: "3.16.0")
     with pytest.raises(ValueError, match="tested MLflow version"):
-        maintenance.load_settings(settings)
+        maintenance.load_settings(*settings)
 
 
 def test_owner_holds_one_lock_across_polls(settings, monkeypatch):
@@ -49,7 +51,7 @@ def test_owner_holds_one_lock_across_polls(settings, monkeypatch):
     connection.execute.return_value.scalar.return_value = True
     monkeypatch.setattr(sqlalchemy, "create_engine", lambda _: engine)
     monkeypatch.setenv("MLFLOW_BACKEND_STORE_URI", "postgresql://test")
-    monkeypatch.setattr(maintenance, "initialize_stores", Mock)
+    monkeypatch.setattr(maintenance, "initialize_stores", lambda: (Mock(), Mock()))
     from mlflow.tracing import trace_archival_service
 
     monkeypatch.setattr(
@@ -58,7 +60,7 @@ def test_owner_holds_one_lock_across_polls(settings, monkeypatch):
     # Claim, first pass, second pass, stop. The connection is never replaced.
     stop = Mock()
     stop.is_set.side_effect = [False, False, False, False, True]
-    maintenance.serve(settings, stop)
+    maintenance.serve(*settings, stop)
     statements = [str(call.args[0]) for call in connection.execute.call_args_list]
     assert sum("pg_try_advisory_lock" in sql for sql in statements) == 1
     assert statements.count("SELECT 1") == 2
@@ -79,7 +81,7 @@ def test_lost_lock_connection_stops_before_work(settings, monkeypatch):
     connection.execute.side_effect = [acquired, OperationalError("SELECT 1", {}, Exception())]
     monkeypatch.setattr(sqlalchemy, "create_engine", lambda _: engine)
     monkeypatch.setenv("MLFLOW_BACKEND_STORE_URI", "postgresql://test")
-    monkeypatch.setattr(maintenance, "initialize_stores", Mock)
+    monkeypatch.setattr(maintenance, "initialize_stores", lambda: (Mock(), Mock()))
     work = Mock()
     from mlflow.tracing import trace_archival_service
 
@@ -87,7 +89,7 @@ def test_lost_lock_connection_stops_before_work(settings, monkeypatch):
     stop = Mock()
     stop.is_set.return_value = False
     with pytest.raises(OperationalError):
-        maintenance.serve(settings, stop)
+        maintenance.serve(*settings, stop)
     work.assert_not_called()
     engine.dispose.assert_called_once()
 
@@ -107,7 +109,7 @@ def test_non_owner_does_no_work(settings, monkeypatch):
     monkeypatch.setattr(maintenance, "initialize_stores", work)
     stop = Mock()
     stop.is_set.side_effect = [False, True, True]
-    maintenance.serve(settings, stop)
+    maintenance.serve(*settings, stop)
     work.assert_not_called()
 
 
@@ -116,8 +118,45 @@ def test_disabled_archival_does_not_connect(settings, monkeypatch):
 
     import sqlalchemy
 
-    Path(settings).write_text("")
+    Path(settings[0]).write_text("")
     connect = Mock(side_effect=AssertionError)
     monkeypatch.setattr(sqlalchemy, "create_engine", connect)
-    maintenance.serve(settings, Mock())
+    maintenance.serve(*settings, Mock())
     connect.assert_not_called()
+
+
+def test_preview_has_its_own_interval(settings, monkeypatch):
+    from pathlib import Path
+
+    import sqlalchemy
+
+    Path(settings[1]).write_text(
+        json.dumps(
+            {
+                "interval_seconds": 600,
+                "workspaces": {"team": {"experiments": ["1"], "run_days": 180}},
+            }
+        )
+    )
+    engine = Mock()
+    engine.dialect.name = "postgresql"
+    connection = Mock()
+    engine.connect.return_value.__enter__ = Mock(return_value=connection)
+    engine.connect.return_value.__exit__ = Mock(return_value=False)
+    connection.execute.return_value.scalar.return_value = True
+    monkeypatch.setattr(sqlalchemy, "create_engine", lambda _: engine)
+    monkeypatch.setenv("MLFLOW_BACKEND_STORE_URI", "postgresql://test")
+    monkeypatch.setattr(maintenance, "initialize_stores", lambda: (Mock(), Mock()))
+    from mlflow.tracing import trace_archival_service
+
+    archive = Mock(return_value=0)
+    monkeypatch.setattr(trace_archival_service, "run_trace_archival_scheduler", archive)
+    work = Mock(return_value={"mode": "preview"})
+    monkeypatch.setattr(maintenance, "preview", work)
+    monkeypatch.setattr(maintenance.time, "monotonic", Mock(side_effect=[0, 0, 300, 600, 600]))
+    stop = Mock()
+    stop.is_set.side_effect = [False, False, False, False, False, True]
+    maintenance.serve(*settings, stop)
+    assert archive.call_count == 3
+    assert work.call_count == 2
+    assert [call.args[0] for call in stop.wait.call_args_list] == [300, 300, 300]

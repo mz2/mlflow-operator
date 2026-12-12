@@ -1964,3 +1964,35 @@ class TestMaintenance:
         ), patch.object(harness.charm, "_get_backend_store_uri", return_value="postgresql://test"):
             assert "MLFLOW_TRACE_ARCHIVAL_CONFIG" not in harness.charm._generate_environment()
         assert harness.charm._maintenance_enabled() is False
+
+    def test_invalid_preview_configuration_blocks(self, harness):
+        harness.begin()
+        with harness.hooks_disabled():
+            harness.update_config({"retention_preview": '{"dry_run":false}'})
+        with pytest.raises(ErrorWithStatus):
+            harness.charm._maintenance_enabled()
+
+    def test_preview_enabled_and_removed(self, harness):
+        harness.begin()
+        raw = json.dumps({"workspaces": {"team": {"experiments": ["1"], "run_days": 180}}})
+        with harness.hooks_disabled():
+            harness.update_config({"retention_preview": raw})
+        with patch.object(
+            MlflowCharm,
+            "service_environment",
+            new_callable=PropertyMock,
+            return_value={"MLFLOW_BACKEND_STORE_URI": "postgresql://test"},
+        ):
+            harness.charm._reconcile_maintenance()
+            update_layer(
+                "mlflow-server",
+                harness.charm.container,
+                harness.charm._mlflow_server_layer,
+                logging.getLogger(__name__),
+            )
+            assert harness.charm.container.get_service(MAINTENANCE_SERVICE).is_running()
+            assert harness.charm.container.pull(f"{MAINTENANCE_DIR}/preview.json").read() == raw
+            with harness.hooks_disabled():
+                harness.update_config({"retention_preview": ""})
+            harness.charm._reconcile_maintenance()
+            assert not harness.charm.container.get_service(MAINTENANCE_SERVICE).is_running()

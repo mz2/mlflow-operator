@@ -75,3 +75,13 @@ options:
       over span contents become unavailable. Requires the tested MLflow 3.15.1 workload.
     type: string
     default: ""
+  retention_preview:
+    description: |
+      Read-only expiry preview as JSON. Empty disables previews. Keys: interval_seconds
+      (60 to 86400, default 3600), batch_size (1 to 1000, default 100), and workspaces.
+      Each workspace names explicit experiment ID strings in experiments, optional
+      trace_days and run_days, and recovery_days (default 30). Durations are positive
+      whole days. The retention.keep tag and model references are reported as protection.
+      Results are bounded samples in workload logs. This setting never deletes data.
+    type: string
+    default: ""
