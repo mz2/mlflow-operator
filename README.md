@@ -91,7 +91,10 @@ To download a specific file:
 minio.download_file(default_bucket_name,'<minio file path>', '<notebook server file path>')
 ```
 
-## Trace archival
+## Trace archival and expiry
 
-See [Trace archival](docs/how-to/manage/trace-retention.rst) for native scheduled archival
-of older trace payloads.
+See [Trace archival and expiry](docs/how-to/manage/trace-retention.rst) for native scheduled
+archival and a separate expiry worker that gates permanent deletion on independent
+evidence.
+Both are disabled by default. Expiry defaults to dry run and requires persistent
+curated S3 object storage, a persistent audit volume and a single application unit.
