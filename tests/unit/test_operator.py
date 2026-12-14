@@ -24,6 +24,8 @@ from charm import (
     ARCHIVAL_CONFIG_PATH,
     AUTH_CONFIG_CONTAINER_PATH,
     AUTH_MODULE_CONTAINER_PATH,
+    EXPIRY_DIR,
+    EXPIRY_SERVICE,
     METRICS_RELATION_NAME,
     MLFLOW_CLIENT_DEFAULT_TIER,
     MLFLOW_CLIENT_RELATION_ENDPOINT,
@@ -57,6 +59,7 @@ ON_EVENT_STEPS = [
     "_ensure_bucket_exists",
     "_reconcile_auth_config",
     "_reconcile_archival_config",
+    "_reconcile_expiry",
     "_get_artifact_store_data",
     "_reconcile_s3_ca_bundle",
     "_generate_environment",  # Called when accessing self._mlflow_server_layer
@@ -536,6 +539,7 @@ class TestCharm:
             harness.charm.logger,
         )
         services = harness.charm.container.get_plan().services
+        assert services.pop(EXPIRY_SERVICE).startup == "disabled"
         assert services == build_expected_pebble_service_plan(expected_environment)
 
     @patch(
@@ -1932,7 +1936,9 @@ class TestArchival:
         ), patch.object(harness.charm, "_get_backend_store_uri", return_value="postgresql://test"):
             harness.charm._reconcile_archival_config()
             first = harness.charm._mlflow_server_layer
-            assert set(first.services) == {WORKLOAD_CONTAINER_NAME}
+            assert set(first.services) == {WORKLOAD_CONTAINER_NAME, EXPIRY_SERVICE}
+            assert first.services[EXPIRY_SERVICE].startup == "disabled"
+            assert "expiry_worker.py" in first.services[EXPIRY_SERVICE].command
             assert (
                 first.services[WORKLOAD_CONTAINER_NAME].environment["MLFLOW_TRACE_ARCHIVAL_CONFIG"]
                 == ARCHIVAL_CONFIG_PATH
@@ -1988,3 +1994,126 @@ class TestArchival:
             assert "MLFLOW_TRACE_ARCHIVAL_CONFIG" not in environment
             assert "MLFLOW_SERVER_ENABLE_JOB_EXECUTION" not in environment
         assert harness.charm._archival_config() is None
+
+
+class TestExpiry:
+    @staticmethod
+    def configuration():
+        return json.dumps(
+            {
+                "enabled": True,
+                "max_traces_per_pass": 10,
+                "policies": [
+                    {
+                        "tenant": "certification",
+                        "workspace": "team",
+                        "tracking_uri": "https://mlflow.example.test",
+                        "experiments": ["1"],
+                        "store": "certification",
+                        "retention_days": 90,
+                    }
+                ],
+            }
+        )
+
+    def test_requires_storage_and_one_unit(self, harness):
+        harness.begin()
+        harness.set_planned_units(1)
+        with harness.hooks_disabled():
+            harness.update_config({"trace_expiry_config": self.configuration()})
+        with pytest.raises(ErrorWithStatus, match="attached expiry-state"):
+            harness.charm._expiry_enabled()
+        harness.add_storage("expiry-state", attach=True)
+        assert harness.charm._expiry_enabled()
+        harness.set_planned_units(2)
+        with pytest.raises(ErrorWithStatus, match="one unit"):
+            harness.charm._expiry_enabled()
+
+    @pytest.mark.parametrize(
+        "invalid_change",
+        [
+            {"trace_expiry_config": "invalid"},
+            {"trace_archival_retention_days": -1},
+            {"trace_archival_max_traces_per_pass": 1001},
+        ],
+    )
+    def test_installs_expiry_and_stops_changed_policy_before_relation_checks(
+        self, harness, invalid_change
+    ):
+        harness.begin()
+        harness.set_planned_units(1)
+        with harness.hooks_disabled():
+            harness.add_storage("expiry-state", attach=True)
+            harness.update_config({"trace_expiry_config": self.configuration()})
+        with patch.object(
+            MlflowCharm,
+            "service_environment",
+            new_callable=PropertyMock,
+            return_value={"MLFLOW_BACKEND_STORE_URI": "postgresql://test"},
+        ):
+            harness.charm._reconcile_expiry()
+            update_layer(
+                "mlflow-server",
+                harness.charm.container,
+                harness.charm._mlflow_server_layer,
+                logging.getLogger(__name__),
+            )
+            assert harness.charm.container.get_service(EXPIRY_SERVICE).is_running()
+            config = json.loads(harness.charm.container.pull(f"{EXPIRY_DIR}/expiry.json").read())
+            assert config["dry_run"] is True
+            assert harness.charm.container.pull(f"{EXPIRY_DIR}/trace_expiry.py").read()
+            # Even a malformed replacement stops the old destructive policy.
+            with harness.hooks_disabled():
+                harness.update_config(invalid_change)
+            harness.charm._on_event(None)
+            assert not harness.charm.container.get_service(EXPIRY_SERVICE).is_running()
+
+    def test_archival_disabled_while_expiry_remains_enabled(self, harness):
+        harness.begin()
+        harness.set_planned_units(1)
+        with harness.hooks_disabled():
+            harness.add_storage("expiry-state", attach=True)
+            harness.update_config(
+                {
+                    "trace_archival_retention_days": 30,
+                    "trace_archival_max_traces_per_pass": 200,
+                    "trace_expiry_config": self.configuration(),
+                }
+            )
+        with patch.object(
+            MlflowCharm,
+            "service_environment",
+            new_callable=PropertyMock,
+            return_value={"MLFLOW_BACKEND_STORE_URI": "postgresql://test"},
+        ), patch.object(
+            harness.charm, "_get_artifact_store_data", return_value=OBJECT_STORAGE_DATA_NORMALIZED
+        ):
+            harness.charm._reconcile_archival_config()
+            harness.charm._reconcile_expiry()
+            update_layer(
+                "mlflow-server",
+                harness.charm.container,
+                harness.charm._mlflow_server_layer,
+                logging.getLogger(__name__),
+            )
+            archival = json.loads(harness.charm.container.pull(ARCHIVAL_CONFIG_PATH).read())[
+                "trace_archival"
+            ]
+            assert archival["location"].endswith("/trace-archive")
+            assert archival["max_traces_per_pass"] == 200
+            expiry = harness.charm.container.pull(f"{EXPIRY_DIR}/expiry.json").read()
+            assert json.loads(expiry)["dry_run"] is True
+            with harness.hooks_disabled():
+                harness.update_config({"trace_archival_retention_days": 0})
+            harness.charm._reconcile_archival_config()
+            harness.charm._reconcile_expiry()
+            assert not harness.charm.container.get_service(EXPIRY_SERVICE).is_running()
+            assert harness.charm.container.pull(ARCHIVAL_CONFIG_PATH).read() == ""
+            assert harness.charm.container.pull(f"{EXPIRY_DIR}/expiry.json").read() == expiry
+            update_layer(
+                "mlflow-server",
+                harness.charm.container,
+                harness.charm._mlflow_server_layer,
+                logging.getLogger(__name__),
+            )
+            assert harness.charm.container.get_service(EXPIRY_SERVICE).is_running()

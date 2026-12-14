@@ -10,12 +10,22 @@ charm-user: non-root
 containers:
   mlflow-server:
     resource: oci-image
+    mounts:
+      - storage: expiry-state
+        location: /var/lib/mlflow-expiry
     uid: 584792
     gid: 584792
   mlflow-prometheus-exporter:
     resource: exporter-oci-image
     uid: 584792
     gid: 584792
+storage:
+  expiry-state:
+    type: filesystem
+    description: Durable expiry audit, interrupted intents and maintenance locks.
+    minimum-size: 1G
+    multiple:
+      range: 0-1
 resources:
   oci-image:
     type: oci-image
