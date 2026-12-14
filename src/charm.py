@@ -70,7 +70,11 @@ from ops.model import ActiveStatus, BlockedStatus, MaintenanceStatus, WaitingSta
 from ops.pebble import ExecError, Layer
 
 from archival_config import ARCHIVAL_PREFIX, archival_settings
+from expiry_config import parse_expiry
 from services.s3 import S3BucketWrapper
+
+EXPIRY_DIR = "/var/lib/pebble/default/expiry"
+EXPIRY_SERVICE = "mlflow-maintenance"
 
 ARCHIVAL_CONFIG_PATH = "/var/lib/pebble/default/trace-archival.json"
 
@@ -210,6 +214,7 @@ class MlflowCharm(CharmBase):
 
         self.framework.observe(self.on.upgrade_charm, self._on_upgrade_charm)
         self.framework.observe(self.on.config_changed, self._on_event)
+        self.framework.observe(self.on.expiry_state_storage_detaching, self._stop_expiry)
         self.framework.observe(self.on.mlflow_server_pebble_ready, self._on_pebble_ready)
 
         for rel in self.model.relations.keys():
@@ -438,6 +443,17 @@ class MlflowCharm(CharmBase):
             },
         }
 
+        enabled = self._expiry_enabled()
+        layer_config["services"][EXPIRY_SERVICE] = {
+            "override": "replace",
+            "summary": "Gated permanent trace expiry",
+            "command": (
+                f"python3 {EXPIRY_DIR}/expiry_worker.py "
+                f"--expiry-config {EXPIRY_DIR}/expiry.json"
+            ),
+            "startup": "enabled" if enabled else "disabled",
+            "environment": self._expiry_environment(),
+        }
         return Layer(layer_config)
 
     def _archival_config(self) -> dict | None:
@@ -478,6 +494,90 @@ class MlflowCharm(CharmBase):
             make_dirs=True,
             permissions=0o644,
         )
+
+    def _expiry_hash(self) -> str:
+        digest = hashlib.sha256()
+        for content in (
+            str(self.config["trace_archival_retention_days"]),
+            str(self.config["trace_archival_max_traces_per_pass"]),
+            self.config["trace_expiry_config"],
+            str(self.app.planned_units()),
+            Path("src/expiry_worker.py").read_text(),
+            Path("src/expiry_config.py").read_text(),
+            Path("src/trace_expiry.py").read_text(),
+            Path("src/curated_objects.py").read_text(),
+        ):
+            digest.update(content.encode())
+            digest.update(b"\0")
+        return digest.hexdigest()
+
+    def _expiry_environment(self) -> dict:
+        return {
+            **self.service_environment,
+            "MLFLOW_EXPIRY_CONFIG_HASH": self._expiry_hash(),
+        }
+
+    def _stop_expiry(self, event=None):
+        if self.container.can_connect():
+            services = self.container.get_services()
+            if EXPIRY_SERVICE in services and services[EXPIRY_SERVICE].is_running():
+                self.container.stop(EXPIRY_SERVICE)
+
+    def _expiry_enabled(self) -> bool:
+        try:
+            expiry = parse_expiry(self.config["trace_expiry_config"])
+            if expiry and expiry["enabled"]:
+                if self.app.planned_units() != 1 or not self.model.storages["expiry-state"]:
+                    raise ValueError("Expiry requires one unit and attached expiry-state storage")
+        except ValueError as error:
+            raise ErrorWithStatus(str(error), BlockedStatus) from error
+        return bool(expiry and expiry["enabled"])
+
+    def _reconcile_expiry(self) -> None:
+        enabled = self._expiry_enabled()
+        services = self.container.get_services()
+        plan = self.container.get_plan()
+        previous = plan.services.get(EXPIRY_SERVICE)
+        changed = previous and previous.environment != self._expiry_environment()
+        if (not enabled or changed) and EXPIRY_SERVICE in services:
+            if services[EXPIRY_SERVICE].is_running():
+                self.container.stop(EXPIRY_SERVICE)
+        for name in (
+            "expiry_worker.py",
+            "expiry_config.py",
+            "trace_expiry.py",
+            "curated_objects.py",
+        ):
+            self.container.push(
+                f"{EXPIRY_DIR}/{name}",
+                Path(f"src/{name}").read_text(),
+                make_dirs=True,
+                permissions=0o644,
+            )
+        expiry = parse_expiry(self.config["trace_expiry_config"])
+        self.container.push(
+            f"{EXPIRY_DIR}/expiry.json",
+            json.dumps(expiry) if expiry else "",
+            make_dirs=True,
+            permissions=0o600,
+        )
+        if enabled:
+            process = self.container.exec(
+                [
+                    "python3",
+                    f"{EXPIRY_DIR}/expiry_worker.py",
+                    "--check",
+                    "--expiry-config",
+                    f"{EXPIRY_DIR}/expiry.json",
+                ]
+            )
+            try:
+                process.wait_output()
+            except ExecError as error:
+                # Validation output must never include workload credentials.
+                raise ErrorWithStatus(
+                    "Expiry settings or the MLflow version are unsupported.", BlockedStatus
+                ) from error
 
     @property
     def _mlflow_exporter_layer(self) -> Layer:
@@ -1406,6 +1506,8 @@ class MlflowCharm(CharmBase):
         """
         if self.container.can_connect():
             services = self.container.get_services()
+            if EXPIRY_SERVICE in services and services[EXPIRY_SERVICE].is_running():
+                self.container.stop(EXPIRY_SERVICE)
             if self._container_name in services and services[self._container_name].is_running():
                 self.logger.info("Backend store relation removed; stopping the tracking server.")
                 self.container.stop(self._container_name)
@@ -1417,6 +1519,15 @@ class MlflowCharm(CharmBase):
     def _on_event(self, event) -> None:
         """Perform all required actions for the Charm."""
         try:
+            # Stop stale policy before unrelated relation checks can defer reconcile.
+            if self.container.can_connect():
+                previous = self.container.get_plan().services.get(EXPIRY_SERVICE)
+                if (
+                    previous
+                    and previous.environment.get("MLFLOW_EXPIRY_CONFIG_HASH")
+                    != self._expiry_hash()
+                ):
+                    self._stop_expiry()
             self._check_leader()
 
             self._check_service_mesh_configured()
@@ -1433,11 +1544,16 @@ class MlflowCharm(CharmBase):
             self._reconcile_auth_config()
 
             self._reconcile_archival_config()
+            self._reconcile_expiry()
             self._reconcile_s3_ca_bundle(self._get_artifact_store_data())
 
             update_layer(
                 self._container_name, self._container, self._mlflow_server_layer, self.logger
             )
+
+            if self._expiry_enabled():
+                if not self.container.get_service(EXPIRY_SERVICE).is_running():
+                    self.container.start(EXPIRY_SERVICE)
 
             self._reconcile_policy_resource_manager()
 

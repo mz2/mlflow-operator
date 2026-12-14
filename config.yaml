@@ -81,3 +81,14 @@ options:
       Candidate selection may examine more traces. Applies when archival is enabled.
     type: int
     default: 100
+  trace_expiry_config:
+    description: |
+      Optional gated permanent trace expiry JSON. Empty disables expiry. Requires
+      enabled, max_traces_per_pass (1 to 1000), and explicit policies with tenant,
+      workspace, experiments, tracking_uri, store and retention_days. dry_run
+      defaults to true and interval_seconds to 300. Requires one application unit
+      and attached expiry-state storage for durable audit. Use an S3 store URI
+      under curated/<tenant>/ on the related object-storage service. Changing dry_run to false permits irreversible exact-ID deletion.
+      See the trace retention guide before enabling.
+    type: string
+    default: ""

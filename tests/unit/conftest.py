@@ -43,3 +43,17 @@ def _make_trace(store, experiment_id, trace_number, end_ms):
 @pytest.fixture
 def make_trace():
     return _make_trace
+
+
+@pytest.fixture
+def scenario(tracking_store, make_trace, tmp_path):
+    from mlflow.utils.workspace_context import ServerWorkspaceContext
+
+    from tests.unit.test_expiry import policy, preserve
+
+    with ServerWorkspaceContext("team"):
+        experiment = tracking_store.create_experiment("expiry")
+        trace_id = make_trace(tracking_store, experiment, 10, 1000)
+        chosen = policy(experiment)
+        snapshot = preserve(tmp_path, chosen, tracking_store.get_trace(trace_id).to_dict())
+        yield tracking_store, chosen, trace_id, snapshot, tmp_path
