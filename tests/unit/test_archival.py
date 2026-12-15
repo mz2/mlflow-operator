@@ -44,7 +44,7 @@ def test_native_archive_keeps_trace_readable(tracking_store, make_trace, tmp_pat
             == 1
         )
         assert store.get_trace(trace_id).data.spans[0].name == "retained evidence"
-        assert list((tmp_path / "archive").rglob("traces.pb"))
+        assert list((tmp_path / "archive").rglob("traces.pb")), result.stdout + result.stderr
         with store.ManagedSessionMaker() as session:
             assert session.query(SqlSpan).filter_by(trace_id=trace_id).one().content == ""
 
@@ -72,7 +72,7 @@ def test_native_periodic_task_initializes_stores_and_archives(
     monkeypatch.setenv(ARTIFACT_ROOT_ENV_VAR, store.artifact_root_uri)
     monkeypatch.setenv("MLFLOW_TRACE_ARCHIVAL_CONFIG", str(config))
     # A fresh consumer resolves stores from the environment set by `mlflow server`.
-    subprocess.run(
+    result = subprocess.run(
         [
             sys.executable,
             "-c",
@@ -91,7 +91,7 @@ task.execute()
         text=True,
         timeout=60,
     )
-    assert list((tmp_path / "archive").rglob("traces.pb"))
+    assert list((tmp_path / "archive").rglob("traces.pb")), result.stdout + result.stderr
     with ServerWorkspaceContext("team"):
         assert store.get_trace(trace_id).data.spans[0].name == "retained evidence"
         with store.ManagedSessionMaker() as session:
