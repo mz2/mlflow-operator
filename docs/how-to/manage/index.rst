@@ -31,3 +31,10 @@ Configure outbound connections through an HTTP proxy:
    :maxdepth: 1
 
    configure-egress-proxy
+
+Manage trace retention:
+
+.. toctree::
+   :maxdepth: 1
+
+   trace-retention

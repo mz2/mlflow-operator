@@ -1,3 +1,21 @@
+# Experimental MLflow charm
+
+This fork publishes `mlflow-server-experimental` to `latest/edge` without requesting
+Charmhub search listing. Pin the charm revision when deploying it.
+
+The `experimental/latest` branch combines upstream main with HTTP egress proxy
+support (canonical/mlflow-operator#609), multi-unit serving (#540) and native
+scheduled trace archival (#606). Archival is disabled by default. This build
+does not include the separate permanent-expiry changes.
+
+The build workflow tests and packages Ubuntu 24.04 AMD64 artifacts. Publishing
+uses a local Charmcraft credential scoped to this charm and channel. Credentials
+are never stored in this repository. The tracking server and exporter OCI
+resources must be published and bound to the charm release separately.
+
+This is an experimental combination. Validate it in a disposable model before
+refreshing a central deployment. Publication does not change running applications.
+
 # Kubeflow + MLflow on Juju with Microk8s
 
 - [Kubeflow + MLflow on Juju with Microk8s](#kubeflow--mlflow-on-juju-with-microk8s)
@@ -90,3 +108,8 @@ To download a specific file:
 ```python
 minio.download_file(default_bucket_name,'<minio file path>', '<notebook server file path>')
 ```
+
+## Trace archival
+
+See [Trace archival](docs/how-to/manage/trace-retention.rst) for native scheduled archival
+of older trace payloads.
