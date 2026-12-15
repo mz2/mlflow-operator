@@ -66,6 +66,9 @@ def test_native_periodic_task_initializes_stores_and_archives(
         trace_id = make_trace(store, experiment_id, 3, 1000)
     config = tmp_path / "archival.json"
     settings = archival_settings(30, 1)
+    # Fresh CI runners may have less uptime than the production polling interval.
+    # MLflow initializes its last-run monotonic timestamp to zero.
+    settings["interval_seconds"] = 1
     settings["location"] = (tmp_path / "archive").as_uri()
     config.write_text(json.dumps({"trace_archival": settings}))
     monkeypatch.setenv(BACKEND_STORE_URI_ENV_VAR, store.db_uri)
