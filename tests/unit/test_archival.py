@@ -44,7 +44,7 @@ def test_native_archive_keeps_trace_readable(tracking_store, make_trace, tmp_pat
             == 1
         )
         assert store.get_trace(trace_id).data.spans[0].name == "retained evidence"
-        assert list((tmp_path / "archive").rglob("traces.pb")), result.stdout + result.stderr
+        assert list((tmp_path / "archive").rglob("traces.pb"))
         with store.ManagedSessionMaker() as session:
             assert session.query(SqlSpan).filter_by(trace_id=trace_id).one().content == ""
 
